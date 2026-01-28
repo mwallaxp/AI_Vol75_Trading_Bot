@@ -1,0 +1,165 @@
+# Vol75 Data Collector Configuration
+
+# Deriv API Settings
+deriv:
+  # Get your app_id from https://api.deriv.com/app-registration
+  app_id: "1089"  # Demo account app_id
+  
+  # Optional: API token for real account access
+  # Get from https://app.deriv.com/account/api-token
+  api_token: null
+  
+  # WebSocket endpoint
+  endpoint: "wss://ws.derivws.com/websockets/v3"
+  
+  # For demo/virtual account, use:
+  # endpoint: "wss://ws.derivws.com/websockets/v3"
+  # For real account, use:
+  # endpoint: "wss://ws.binaryws.com/websockets/v3"
+
+# Data Collection Settings
+collection:
+  # Trading symbol to collect
+  symbol: "R_75"  # Volatility 75 Index
+  
+  # Timeframes to collect and aggregate
+  # Available: 1min, 5min, 15min, 1H, 4H, 1D
+  timeframes:
+    - "1min"
+    - "5min"
+    - "15min"
+    - "1H"
+    - "4H"
+    - "1D"
+  
+  # How often to store buffered data (seconds)
+  storage_interval: 10
+  
+  # Buffer size before forcing flush
+  buffer_size: 1000
+  
+  # Data validation settings
+  validation:
+    # Maximum allowed price change percentage (anomaly detection)
+    max_price_change: 0.05  # 5%
+    
+    # Enable/disable anomaly filtering
+    filter_anomalies: true
+
+# Database Configuration (PostgreSQL/TimescaleDB)
+database:
+  # Enable database storage
+  enabled: true
+  
+  # Database connection details
+  host: "localhost"
+  port: 5432
+  database: "vol75_db" 
+  user: "vol75_user"     # 
+  password: "vol75_pass" 
+    
+
+  # Connection pool settings
+  min_connections: 2
+  max_connections: 10
+  
+  # Buffer settings
+  buffer_size: 1000
+  
+  # Auto-flush interval (seconds)
+  flush_interval: 30
+
+# Parquet Storage (Alternative/Additional to Database)
+parquet:
+  # Enable Parquet file storage
+  enabled: false
+  
+  # Base directory for Parquet files
+  base_path: "./data/parquet"
+  
+  # Partitioning strategy
+  partition_by: "daily"  # daily, weekly, monthly
+  
+  # Compression algorithm
+  compression: "snappy"  # snappy, gzip, brotli
+
+# Monitoring and Logging
+monitoring:
+  # Logging level: DEBUG, INFO, WARNING, ERROR, CRITICAL
+  log_level: "INFO"
+  
+  # Log file location
+  log_file: "vol75_collector.log"
+  
+  # Enable metrics collection
+  metrics_enabled: true
+  
+  # Health check interval (seconds)
+  health_check_interval: 60
+  
+  # Alert thresholds
+  alerts:
+    # Alert if no ticks received for X seconds
+    tick_timeout: 300
+    
+    # Alert if error rate exceeds X per minute
+    error_rate: 10
+
+# Rate Limiting (to comply with API limits)
+rate_limiting:
+  # Maximum API requests per second
+  max_requests_per_second: 10
+  
+  # Maximum concurrent connections
+  max_connections: 5
+  
+  # Backoff strategy
+  backoff:
+    initial_delay: 1
+    max_delay: 60
+    multiplier: 2
+
+# Historical Data Fetching
+historical:
+  # Default days of history to fetch on startup
+  default_days: 7
+  
+  # Batch size for historical requests
+  batch_size: 5000
+  
+  # Enable automatic gap detection and backfilling
+  auto_backfill: true
+  
+  # Backfill check interval (hours)
+  backfill_interval: 24
+
+# Performance Tuning
+performance:
+  # Use asyncio for concurrent operations
+  async_enabled: true
+  
+  # Worker thread pool size
+  worker_threads: 4
+  
+  # Memory limits
+  max_memory_mb: 1024
+  
+  # Enable data compression in memory
+  compress_in_memory: false
+
+# Feature Flags
+features:
+  # Enable real-time tick streaming
+  tick_streaming: true
+  
+  # Enable candle aggregation
+  candle_aggregation: true
+  
+  # Enable historical data fetching
+  historical_fetch: true
+  
+  # Enable data validation
+  data_validation: true
+  
+  # Enable automatic recovery from errors
+  auto_recovery: true
