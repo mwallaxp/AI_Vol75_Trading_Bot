@@ -29,7 +29,7 @@ class FeatureConfig:
     bollinger_std: int = 2
     atr_period: int = 14
     
-    # Feature engineering
+    # Feature engineering options
     include_time_features: bool = True
     include_lag_features: bool = True
     lag_periods: List[int] = None
@@ -69,7 +69,7 @@ class TechnicalIndicators:
         delta = data.diff()
         gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
         loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-        rs = gain / loss
+        rs = gain / loss.replace(0, np.nan)
         rsi = 100 - (100 / (1 + rs))
         return rsi
     
@@ -99,8 +99,8 @@ class TechnicalIndicators:
         high_close = np.abs(high - close.shift())
         low_close = np.abs(low - close.shift())
         ranges = pd.concat([high_low, high_close, low_close], axis=1)
-        true_range = np.max(ranges, axis=1)
-        atr = pd.Series(true_range).rolling(window=period).mean()
+        true_range = ranges.max(axis=1)
+        atr = true_range.rolling(window=period).mean()
         return atr
     
     @staticmethod
@@ -108,7 +108,7 @@ class TechnicalIndicators:
         """Stochastic Oscillator (%K and %D)"""
         lowest_low = low.rolling(window=period).min()
         highest_high = high.rolling(window=period).max()
-        k_percent = 100 * ((close - lowest_low) / (highest_high - lowest_low))
+        k_percent = 100 * ((close - lowest_low) / (highest_high - lowest_low + 1e-10))
         d_percent = k_percent.rolling(window=3).mean()
         return k_percent, d_percent
     
@@ -121,24 +121,19 @@ class TechnicalIndicators:
     @staticmethod
     def adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
         """Average Directional Index"""
-        # Calculate +DM and -DM
         high_diff = high.diff()
         low_diff = -low.diff()
         
         plus_dm = high_diff.where((high_diff > low_diff) & (high_diff > 0), 0)
         minus_dm = low_diff.where((low_diff > high_diff) & (low_diff > 0), 0)
         
-        # Calculate ATR
         atr = TechnicalIndicators.atr(high, low, close, period)
         
-        # Calculate directional indicators
-        plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr)
-        minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr)
+        plus_di = 100 * (plus_dm.rolling(window=period).mean() / atr.replace(0, np.nan))
+        minus_di = 100 * (minus_dm.rolling(window=period).mean() / atr.replace(0, np.nan))
         
-        # Calculate DX and ADX
-        dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di)
+        dx = 100 * np.abs(plus_di - minus_di) / (plus_di + minus_di + 1e-10)
         adx = dx.rolling(window=period).mean()
-        
         return adx
 
 
@@ -155,7 +150,7 @@ class FeatureEngineering:
         Create comprehensive feature set from OHLCV data
         
         Args:
-            df: DataFrame with columns: timestamp, open, high, low, close, volume
+            df: DataFrame with columns: timestamp, open, high, low, close, (optional volume/tick_count)
             fit_scaler: Whether to fit the scaler (True for training data)
         
         Returns:
@@ -164,7 +159,11 @@ class FeatureEngineering:
         logger.info(f"Creating features from {len(df)} samples")
         
         df = df.copy()
-        df = df.sort_values('timestamp').reset_index(drop=True)
+        
+        # Sort by timestamp if present
+        if 'timestamp' in df.columns:
+            df['timestamp'] = pd.to_datetime(df['timestamp'])
+            df = df.sort_values('timestamp').reset_index(drop=True)
         
         features = pd.DataFrame(index=df.index)
         
@@ -173,21 +172,23 @@ class FeatureEngineering:
         features['high'] = df['high']
         features['low'] = df['low']
         features['close'] = df['close']
-        features['volume'] = df.get('volume', df.get('tick_count', 0))
+        
+        # Handle volume / tick_count safely
+        volume_series = df.get('volume', df.get('tick_count', pd.Series(0, index=df.index)))
         
         # Price-based features
         features = self._add_price_features(features, df)
         
         # Technical indicators
-        features = self._add_technical_indicators(features, df)
+        features = self._add_technical_indicators(features, df, volume_series)
         
         # Time-based features
-        if self.config.include_time_features:
+        if self.config.include_time_features and 'timestamp' in df.columns:
             features = self._add_time_features(features, df)
         
         # Lag features
         if self.config.include_lag_features:
-            features = self._add_lag_features(features, df)
+            features = self._add_lag_features(features, df, volume_series)
         
         # Rolling statistics
         if self.config.include_rolling_stats:
@@ -196,7 +197,7 @@ class FeatureEngineering:
         # Market regime features
         features = self._add_market_regime_features(features, df)
         
-        # Drop NaN rows (from indicators requiring history)
+        # Drop NaN rows
         initial_len = len(features)
         features = features.dropna()
         logger.info(f"Dropped {initial_len - len(features)} rows due to NaN values")
@@ -214,40 +215,34 @@ class FeatureEngineering:
     
     def _add_price_features(self, features: pd.DataFrame, df: pd.DataFrame) -> pd.DataFrame:
         """Add basic price-derived features"""
-        # Price changes
         features['price_change'] = df['close'].pct_change()
         features['price_change_abs'] = df['close'].diff()
         
-        # High-Low range
         features['hl_range'] = df['high'] - df['low']
-        features['hl_range_pct'] = (df['high'] - df['low']) / df['close']
+        features['hl_range_pct'] = (df['high'] - df['low']) / df['close'].replace(0, 1e-10)
         
-        # Open-Close relationship
         features['oc_diff'] = df['close'] - df['open']
-        features['oc_diff_pct'] = (df['close'] - df['open']) / df['open']
+        features['oc_diff_pct'] = (df['close'] - df['open']) / df['open'].replace(0, 1e-10)
         
-        # Candle patterns
         features['upper_shadow'] = df['high'] - df[['open', 'close']].max(axis=1)
         features['lower_shadow'] = df[['open', 'close']].min(axis=1) - df['low']
         features['body_size'] = np.abs(df['close'] - df['open'])
         
-        # Price position in range
         features['close_position'] = (df['close'] - df['low']) / (df['high'] - df['low'] + 1e-10)
         
         return features
     
-    def _add_technical_indicators(self, features: pd.DataFrame, df: pd.DataFrame) -> pd.DataFrame:
+    def _add_technical_indicators(self, features: pd.DataFrame, df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:
         """Add technical indicators"""
         close = df['close']
         high = df['high']
         low = df['low']
-        volume = df.get('volume', df.get('tick_count', pd.Series(0, index=df.index)))
         
         # Moving Averages
         for period in self.config.sma_periods:
             features[f'sma_{period}'] = TechnicalIndicators.sma(close, period)
             features[f'sma_{period}_diff'] = close - features[f'sma_{period}']
-            features[f'sma_{period}_diff_pct'] = (close - features[f'sma_{period}']) / features[f'sma_{period}']
+            features[f'sma_{period}_diff_pct'] = (close - features[f'sma_{period}']) / features[f'sma_{period}'].replace(0, 1e-10)
         
         for period in self.config.ema_periods:
             features[f'ema_{period}'] = TechnicalIndicators.ema(close, period)
@@ -258,7 +253,7 @@ class FeatureEngineering:
             fast_ma = features[f'sma_{self.config.sma_periods[0]}']
             slow_ma = features[f'sma_{self.config.sma_periods[1]}']
             features['ma_crossover'] = fast_ma - slow_ma
-            features['ma_crossover_pct'] = (fast_ma - slow_ma) / slow_ma
+            features['ma_crossover_pct'] = (fast_ma - slow_ma) / slow_ma.replace(0, 1e-10)
         
         # RSI
         features['rsi'] = TechnicalIndicators.rsi(close, self.config.rsi_period)
@@ -281,12 +276,12 @@ class FeatureEngineering:
         features['bb_upper'] = bb_upper
         features['bb_middle'] = bb_middle
         features['bb_lower'] = bb_lower
-        features['bb_width'] = (bb_upper - bb_lower) / bb_middle
+        features['bb_width'] = (bb_upper - bb_lower) / bb_middle.replace(0, 1e-10)
         features['bb_position'] = (close - bb_lower) / (bb_upper - bb_lower + 1e-10)
         
         # ATR
         features['atr'] = TechnicalIndicators.atr(high, low, close, self.config.atr_period)
-        features['atr_pct'] = features['atr'] / close
+        features['atr_pct'] = features['atr'] / close.replace(0, 1e-10)
         
         # Stochastic
         stoch_k, stoch_d = TechnicalIndicators.stochastic(high, low, close)
@@ -307,41 +302,27 @@ class FeatureEngineering:
     def _add_time_features(self, features: pd.DataFrame, df: pd.DataFrame) -> pd.DataFrame:
         """Add time-based features"""
         if 'timestamp' not in df.columns:
+            logger.warning("No 'timestamp' column found. Skipping time features.")
             return features
         
         timestamps = pd.to_datetime(df['timestamp'])
         
-        # Cyclical encoding for hour
         features['hour_sin'] = np.sin(2 * np.pi * timestamps.dt.hour / 24)
         features['hour_cos'] = np.cos(2 * np.pi * timestamps.dt.hour / 24)
         
-        # Day of week (cyclical)
         features['dow_sin'] = np.sin(2 * np.pi * timestamps.dt.dayofweek / 7)
         features['dow_cos'] = np.cos(2 * np.pi * timestamps.dt.dayofweek / 7)
         
-        # Day of month (cyclical)
-        features['dom_sin'] = np.sin(2 * np.pi * timestamps.dt.day / 31)
-        features['dom_cos'] = np.cos(2 * np.pi * timestamps.dt.day / 31)
-        
-        # Month (cyclical)
-        features['month_sin'] = np.sin(2 * np.pi * timestamps.dt.month / 12)
-        features['month_cos'] = np.cos(2 * np.pi * timestamps.dt.month / 12)
-        
-        # Trading session indicators
-        features['is_london_session'] = ((timestamps.dt.hour >= 8) & (timestamps.dt.hour < 16)).astype(int)
-        features['is_ny_session'] = ((timestamps.dt.hour >= 13) & (timestamps.dt.hour < 21)).astype(int)
-        features['is_asia_session'] = ((timestamps.dt.hour >= 0) & (timestamps.dt.hour < 8)).astype(int)
-        
         return features
     
-    def _add_lag_features(self, features: pd.DataFrame, df: pd.DataFrame) -> pd.DataFrame:
+    def _add_lag_features(self, features: pd.DataFrame, df: pd.DataFrame, volume: pd.Series) -> pd.DataFrame:
         """Add lagged price features"""
         close = df['close']
         
         for lag in self.config.lag_periods:
             features[f'close_lag_{lag}'] = close.shift(lag)
             features[f'return_lag_{lag}'] = close.pct_change(lag)
-            features[f'volume_lag_{lag}'] = df.get('volume', df.get('tick_count', 0)).shift(lag)
+            features[f'volume_lag_{lag}'] = volume.shift(lag)
         
         return features
     
@@ -350,28 +331,23 @@ class FeatureEngineering:
         close = df['close']
         returns = close.pct_change()
         
-        # Collect all rolling features in a dictionary first
         rolling_features = {}
         
         for window in self.config.rolling_windows:
-            # Price statistics
             rolling_features[f'rolling_mean_{window}'] = close.rolling(window=window).mean()
             rolling_features[f'rolling_std_{window}'] = close.rolling(window=window).std()
             rolling_features[f'rolling_min_{window}'] = close.rolling(window=window).min()
             rolling_features[f'rolling_max_{window}'] = close.rolling(window=window).max()
             
-            # Return statistics
             rolling_features[f'rolling_return_mean_{window}'] = returns.rolling(window=window).mean()
             rolling_features[f'rolling_return_std_{window}'] = returns.rolling(window=window).std()
             rolling_features[f'rolling_return_skew_{window}'] = returns.rolling(window=window).skew()
             rolling_features[f'rolling_return_kurt_{window}'] = returns.rolling(window=window).kurt()
             
-            # Price position relative to rolling stats
             rolling_mean = rolling_features[f'rolling_mean_{window}']
             rolling_std = rolling_features[f'rolling_std_{window}']
             rolling_features[f'z_score_{window}'] = (close - rolling_mean) / (rolling_std + 1e-10)
         
-        # Concatenate all at once to avoid fragmentation
         rolling_df = pd.DataFrame(rolling_features, index=features.index)
         features = pd.concat([features, rolling_df], axis=1)
         
@@ -381,30 +357,22 @@ class FeatureEngineering:
         """Add market regime classification features"""
         close = df['close']
         
-        # Collect regime features in dictionary
         regime_features = {}
         
-        # Volatility regime
         returns = close.pct_change()
         volatility = returns.rolling(window=20).std()
         regime_features['volatility'] = volatility
-        regime_features['volatility_regime'] = pd.qcut(
-            volatility, q=3, labels=[0, 1, 2], duplicates='drop'
-        ).astype(float)
         
-        # Trend strength
         sma_20 = close.rolling(window=20).mean()
         sma_50 = close.rolling(window=50).mean()
-        regime_features['trend_strength'] = (sma_20 - sma_50) / sma_50
+        regime_features['trend_strength'] = (sma_20 - sma_50) / sma_50.replace(0, 1e-10)
         regime_features['is_uptrend'] = (sma_20 > sma_50).astype(int)
         regime_features['is_downtrend'] = (sma_20 < sma_50).astype(int)
         
-        # Price momentum
         regime_features['momentum_5'] = close.pct_change(5)
         regime_features['momentum_10'] = close.pct_change(10)
         regime_features['momentum_20'] = close.pct_change(20)
         
-        # Concatenate all at once
         regime_df = pd.DataFrame(regime_features, index=features.index)
         features = pd.concat([features, regime_df], axis=1)
         
@@ -448,19 +416,11 @@ class LabelGenerator:
     @staticmethod
     def create_classification_labels(
         df: pd.DataFrame,
-        lookahead: int = 5,
-        threshold: float = 0.0008
+        lookahead: float = 20,
+        threshold: float = 0.002
     ) -> pd.Series:
         """
         Create classification labels (Buy/Sell/Hold)
-        
-        Args:
-            df: DataFrame with 'close' column
-            lookahead: Periods to look ahead
-            threshold: Minimum return threshold for buy/sell
-        
-        Returns:
-            Series with labels: 0 (Sell), 1 (Hold), 2 (Buy)
         """
         future_returns = df['close'].pct_change(lookahead).shift(-lookahead)
         
@@ -469,45 +429,12 @@ class LabelGenerator:
         labels[future_returns < -threshold] = 0  # Sell
         
         return labels
-    
-    @staticmethod
-    def create_regression_labels(
-        df: pd.DataFrame,
-        lookahead: int = 10,
-        target: str = 'return'
-    ) -> pd.Series:
-        """
-        Create regression labels
-        
-        Args:
-            df: DataFrame with 'close' column
-            lookahead: Periods to look ahead
-            target: 'return' or 'price'
-        
-        Returns:
-            Series with target values
-        """
-        if target == 'return':
-            return df['close'].pct_change(lookahead).shift(-lookahead)
-        else:  # price
-            return df['close'].shift(-lookahead)
-    
-    @staticmethod
-    def create_multi_horizon_labels(
-        df: pd.DataFrame,
-        horizons: List[int] = [5, 10, 20]
-    ) -> pd.DataFrame:
-        """Create labels for multiple prediction horizons"""
-        labels = pd.DataFrame(index=df.index)
-        
-        for horizon in horizons:
-            labels[f'return_{horizon}'] = df['close'].pct_change(horizon).shift(-horizon)
-            labels[f'direction_{horizon}'] = (labels[f'return_{horizon}'] > 0).astype(int)
-        
-        return labels
 
 
-# Example usage
+# ──────────────────────────────────────────────────────────────
+#                  Example Usage (fixed)
+# ──────────────────────────────────────────────────────────────
+
 def example_usage():
     """Example of feature engineering pipeline"""
     from vol75_storage import DatabaseManager
@@ -516,12 +443,12 @@ def example_usage():
     async def fetch_and_engineer():
         # Initialize database
         db_config = {
-        'host': 'localhost',
-        'port': 5432,
-        'user': 'vol75_user',     # 
-        'password': 'vol75_pass', # 
-        'database': 'vol75_db'    # 
-     }
+            'host': 'localhost',
+            'port': 5432,
+            'user': 'vol75_user',
+            'password': 'vol75_pass',
+            'database': 'vol75_db'
+        }
         
         db = DatabaseManager(db_config)
         await db.initialize()
@@ -543,12 +470,14 @@ def example_usage():
             rolling_windows=[5, 10, 20]
         )
         
-        # Create features
-        feature_eng = FeatureEngineering(config)
-        features = feature_eng.create_features(df, fit_scaler=True)
+        # Create features using the class
+        feature_eng = FeatureEngineering(config=config)
+        features = feature_eng.create_features(df=df, fit_scaler=True)
         
         # Create labels
-        labels = LabelGenerator.create_classification_labels(df, lookahead=10, threshold=0.002)
+        labels = LabelGenerator.create_classification_labels(
+            df, lookahead=10, threshold=0.002
+        )
         
         # Align features and labels
         valid_indices = features.index.intersection(labels.index)
@@ -560,7 +489,7 @@ def example_usage():
         print(f"\nFeature columns: {X.columns.tolist()[:10]}...")
         print(f"\nLabel distribution:\n{y.value_counts()}")
         
-        # Save for later use
+        # Save
         feature_eng.save_scaler('models/scaler.pkl')
         X.to_parquet('data/features_train.parquet')
         y.to_frame('label').to_parquet('data/labels_train.parquet')

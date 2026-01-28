@@ -17,7 +17,6 @@ logger = logging.getLogger(__name__)
 # ============================================
 # EXAMPLE 1: Complete Training Pipeline
 # ============================================
-
 async def example_1_complete_training():
     """
     Complete workflow: Data → Features → Training → Evaluation
@@ -62,7 +61,7 @@ async def example_1_complete_training():
         lag_periods=[1, 2, 3, 5, 10],
         rolling_windows=[5, 10, 20, 50]
     )
-    
+
     feature_eng = FeatureEngineering(config)
     X = feature_eng.create_features(df, fit_scaler=True)
     print(f"   Created {X.shape[1]} features from {X.shape[0]} samples")
@@ -116,8 +115,18 @@ async def example_1_complete_training():
         'num_classes': 3
     }
     
+    # Assuming X and y are already aligned and sorted by time
+    train_ratio = 0.80
+    split_idx = int(len(X) * train_ratio)
+
+    X_train = X.iloc[:split_idx]
+    y_train = y.iloc[:split_idx]
+
+    X_val = X.iloc[split_idx:]
+    y_val = y.iloc[split_idx:]
+# Now train
     trainer = ModelTrainer('lstm', config=lstm_config)
-    results = trainer.train(X, y)
+    results = trainer.train(X_train, y_train, X_val, y_val)
     trainer.save_model('vol75_lstm_v1')
     
     print("\n6. Results:")
@@ -143,7 +152,138 @@ async def example_1_complete_training():
     
     await db.close()
     print("\n✓ Training pipeline complete!")
-
+async def example_1_complete_training():
+    """
+    Complete workflow: Data → Features → Training → Evaluation
+    """
+    print("=" * 60)
+    print("EXAMPLE 1: Complete Training Pipeline")
+    print("=" * 60)
+    
+    from vol75_storage import DatabaseManager
+    from ml_feature_engineering import FeatureEngineering, FeatureConfig, LabelGenerator
+    from ml_training_pipeline import ModelTrainer
+    
+    # 1. Connect to database
+    db_config = {
+        'host': 'localhost',
+        'port': 5432,
+        'user': 'vol75_user',
+        'password': 'vol75_pass',
+        'database': 'vol75_db'
+    }
+    
+    db = DatabaseManager(db_config)
+    await db.initialize()
+    
+    # 2. Fetch historical data (last 90 days)
+    end_time = datetime.now()
+    start_time = end_time - timedelta(days=90)
+    
+    print(f"\n1. Fetching data from {start_time} to {end_time}")
+    candles = await db.get_candles('R_75', '1H', start_time, end_time)
+    df = pd.DataFrame(candles)
+    print(f"   Loaded {len(df)} candles")
+    
+    # 3. Feature engineering
+    print("\n2. Creating features...")
+    config = FeatureConfig(
+        sma_periods=[5, 10, 20, 50, 200],
+        ema_periods=[9, 21, 55],
+        include_time_features=True,
+        include_lag_features=True,
+        lag_periods=[1, 2, 3, 5, 10],
+        rolling_windows=[5, 10, 20, 50]
+    )
+    
+    feature_eng = FeatureEngineering(config)
+    X = feature_eng.create_features(df, fit_scaler=True)
+    print(f"   Created {X.shape[1]} features from {X.shape[0]} samples")
+    
+    # 4. Create labels
+    print("\n3. Creating labels...")
+    y = LabelGenerator.create_classification_labels(
+        df,
+        lookahead=10,  # Predict 10 hours ahead
+        threshold=0.002  # 0.2% threshold
+    )
+    
+    # Align features and labels
+    valid_indices = X.index.intersection(y.index)
+    X = X.loc[valid_indices]
+    y = y.loc[valid_indices]
+    
+    print(f"   Label distribution:")
+    print(f"   {y.value_counts()}")
+    
+    # Split into train/val/test (chronological)
+    print("\n4. Splitting data...")
+    n = len(X)
+    train_end = int(n * 0.7)
+    val_end = int(n * 0.85)
+    
+    X_train = X.iloc[:train_end]
+    y_train = y.iloc[:train_end]
+    X_val   = X.iloc[train_end:val_end]
+    y_val   = y.iloc[train_end:val_end]
+    X_test  = X.iloc[val_end:]
+    y_test  = y.iloc[val_end:]
+    
+    print(f"   Train: {len(X_train)}, Val: {len(X_val)}, Test: {len(X_test)}")
+    
+    # 5. Train LSTM model
+    print("\n5. Training LSTM model...")
+    lstm_config = {
+        'hidden_size': 128,
+        'num_layers': 2,
+        'dropout': 0.2,
+        'sequence_length': 60,
+        'batch_size': 32,
+        'learning_rate': 0.001,
+        'num_epochs': 50,
+        'early_stopping_patience': 10,
+        'num_classes': 3
+    }
+    
+    trainer = ModelTrainer('lstm', config=lstm_config)
+    train_results = trainer.train(X_train, y_train, X_val, y_val)
+    
+    # 6. Evaluate on test set
+    print("\n6. Evaluating on test set...")
+    test_metrics = trainer.evaluate(X_test, y_test)
+    
+    # 7. Print results safely
+    print("\n7. Results:")
+    if 'error' in train_results:
+        print(f"   Training failed: {train_results['error']}")
+    else:
+        print(f"   Best validation accuracy: {train_results.get('best_val_acc', 0):.2f}%")
+    
+    print(f"   Test Accuracy: {test_metrics.get('accuracy', 0):.4f}")
+    print(f"   Test Precision: {test_metrics.get('precision', 0):.4f}")
+    print(f"   Test Recall: {test_metrics.get('recall', 0):.4f}")
+    print(f"   Test F1 Score: {test_metrics.get('f1', 0):.4f}")
+    
+    # Save model
+    trainer.save_model('vol75_lstm_v1')
+    
+    # 8. Train LightGBM for comparison
+    print("\n8. Training LightGBM model for comparison...")
+    lgb_config = {
+        'n_estimators': 500,
+        'max_depth': 8,
+        'learning_rate_boost': 0.05,
+        'num_classes': 3
+    }
+    
+    lgb_trainer = ModelTrainer('lightgbm', config=lgb_config)
+    lgb_train_results = lgb_trainer.train(X_train, y_train, X_val, y_val)
+    lgb_test_metrics = lgb_trainer.evaluate(X_test, y_test)
+    
+    print(f"   LightGBM Test Accuracy: {lgb_test_metrics.get('accuracy', 0):.4f}")
+    
+    await db.close()
+    print("\n✓ Training pipeline complete!")
 
 # ============================================
 # EXAMPLE 2: Backtesting
